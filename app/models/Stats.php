@@ -100,14 +100,15 @@ class Stats
     }
 
     // Rezerwacje utworzone w bieżącym miesiącu i przychód zrealizowanych z tego okresu.
+    // Agregacja jest w v_monthly_revenue (grupa po miesiącu created_at).
     public function monthlyStats(): array
     {
         $row = $this->pdo->query(
-            "SELECT COUNT(*) AS reservations,
-                    COALESCE(SUM(CASE WHEN status = 'zrealizowana' THEN final_price ELSE 0 END), 0) AS revenue
-             FROM reservations
-             WHERE created_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
-               AND created_at < DATE_ADD(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 1 MONTH)"
+            "SELECT reservations_count AS reservations,
+                    revenue_completed AS revenue
+             FROM v_monthly_revenue
+             WHERE miesiac = DATE_FORMAT(CURDATE(), '%Y-%m')
+             LIMIT 1"
         )->fetch();
 
         if (!is_array($row)) {
@@ -138,15 +139,13 @@ class Stats
     }
 
     // Obłożenie pracowników: liczba rezerwacji per pracownik (TOP 5).
+    // Widok zwraca też usługi, zrealizowane i minuty — panel korzysta
+    // z tych samych danych, więc nie liczy ich ponownie w PHP.
     public function workload(int $limit = 5): array
     {
         $statement = $this->pdo->prepare(
-            "SELECT e.id, CONCAT(u.first_name, ' ', u.last_name) AS employee_name,
-                    COUNT(r.id) AS total
-             FROM employees e
-             JOIN users u ON u.id = e.user_id
-             LEFT JOIN reservations r ON r.employee_id = e.id
-             GROUP BY e.id, u.first_name, u.last_name
+            "SELECT employee_id AS id, employee_name, reservations_total AS total
+             FROM v_employee_workload
              ORDER BY total DESC, employee_name ASC
              LIMIT :limit"
         );

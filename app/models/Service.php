@@ -42,21 +42,22 @@ class Service
 
     // Aktywne usługi dla oferty publicznej; opcjonalnie zawężone
     // do jednej kategorii (filtr ?category=X na stronie oferty).
+    // Widok v_service_offer daje gotową nazwę kategorii i liczniki, więc
+    // lista nie powtarza JOIN-a w każdym kontrolerze.
     public function allActive(?int $categoryId = null): array
     {
-        $sql = 'SELECT s.id, s.category_id, s.name, s.description, s.duration_minutes,
-                       s.price, c.name AS category_name
-                FROM services s
-                JOIN service_categories c ON c.id = s.category_id
-                WHERE s.is_active = 1';
+        $sql = 'SELECT id, category_id, name, description, duration_minutes,
+                       price, category_name
+                FROM v_service_offer
+                WHERE is_active = 1';
 
         $params = [];
         if ($categoryId !== null) {
-            $sql .= ' AND s.category_id = :category_id';
+            $sql .= ' AND category_id = :category_id';
             $params['category_id'] = $categoryId;
         }
 
-        $sql .= ' ORDER BY c.name ASC, s.name ASC';
+        $sql .= ' ORDER BY category_name ASC, name ASC';
 
         $statement = $this->pdo->prepare($sql);
         $statement->execute($params);

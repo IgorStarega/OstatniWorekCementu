@@ -89,6 +89,12 @@ set_exception_handler(function (Throwable $exception): void {
 
 $config = require BASE_PATH . '/config/config.php';
 
+// HSTS tylko w prod i tylko po HTTPS (bezpośrednim albo za zaufanym proxy).
+// Nagłówek musi być wysłany przed treścią, dlatego jest tutaj, a nie w widoku.
+if (($config['app']['env'] ?? 'local') === 'prod' && requestIsHttps() && !headers_sent()) {
+    header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+}
+
 // Hartowanie sesji — musi trafić przed pierwszym session_start().
 // use_strict_mode blokuje przyjmowanie nieznanych identyfikatorów sesji,
 // httponly ukrywa ciasteczko przed JS, samesite ogranicza wysyłanie w CSRF.

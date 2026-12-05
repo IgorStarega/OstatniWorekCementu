@@ -1,18 +1,44 @@
 <h2>Oferta usług</h2>
 <p class="text-muted">Przeglądaj usługi budowlane albo zawęź listę do jednej kategorii.</p>
 
+<?php
+// Filtr kategorii i dostępności są przekazywane w GET, więc oba linki
+// muszą je zachować. &amp; jest poprawnym separatorem w atrybucie href.
+$availableQuery = $available !== '' ? '&amp;available=' . urlencode($available) : '';
+?>
+
+<form method="get" action="/" class="row g-2 align-items-end mb-4">
+    <input type="hidden" name="page" value="offer">
+    <?php if ($categoryId !== null): ?>
+        <input type="hidden" name="category" value="<?= (int) $categoryId ?>">
+    <?php endif; ?>
+    <div class="col-auto">
+        <label for="available" class="form-label">Dostępność</label>
+        <select class="form-select" id="available" name="available">
+            <option value=""<?= $available === '' ? ' selected' : '' ?>>Wszystkie</option>
+            <option value="today"<?= $available === 'today' ? ' selected' : '' ?>>Dziś</option>
+            <option value="7"<?= $available === '7' ? ' selected' : '' ?>>7 dni</option>
+            <option value="30"<?= $available === '30' ? ' selected' : '' ?>>30 dni</option>
+        </select>
+    </div>
+    <div class="col-auto">
+        <button class="btn btn-primary" type="submit">Filtruj</button>
+    </div>
+</form>
+
 <?php if ($categoryList === []): ?>
     <p>Na razie nie ma żadnych aktywnych usług. Zapraszamy wkrótce.</p>
 <?php else: ?>
     <nav aria-label="Filtr kategorii">
         <ul class="nav nav-pills gap-2 mb-4">
             <li class="nav-item">
-                <a class="nav-link<?= $categoryId === null ? ' active' : '' ?>" href="/?page=offer">Wszystkie</a>
+                <a class="nav-link<?= $categoryId === null ? ' active' : '' ?>"
+                   href="/?page=offer<?= $availableQuery ?>">Wszystkie</a>
             </li>
             <?php foreach ($categoryList as $category): ?>
                 <li class="nav-item">
                     <a class="nav-link<?= $categoryId === (int) $category['id'] ? ' active' : '' ?>"
-                       href="/?page=offer&amp;category=<?= (int) $category['id'] ?>">
+                       href="/?page=offer&amp;category=<?= (int) $category['id'] ?><?= $availableQuery ?>">
                         <?= htmlspecialchars($category['name'], ENT_QUOTES, 'UTF-8') ?>
                         <span class="badge text-bg-secondary ms-1"><?= (int) $category['services_count'] ?></span>
                     </a>
@@ -28,7 +54,7 @@
                     <div class="card-body">
                         <h3 class="card-title h5">
                             <a class="link-underline-opacity-0"
-                               href="/?page=offer&amp;category=<?= (int) $category['id'] ?>">
+                               href="/?page=offer&amp;category=<?= (int) $category['id'] ?><?= $availableQuery ?>">
                                 <?= htmlspecialchars($category['name'], ENT_QUOTES, 'UTF-8') ?>
                             </a>
                         </h3>
@@ -51,7 +77,11 @@
     </h3>
 
     <?php if ($serviceList === []): ?>
-        <p>Ta kategoria nie ma obecnie żadnej aktywnej usługi.</p>
+        <p>
+            <?= $available !== ''
+                ? 'Brak usług z wolnym terminem w wybranym okresie.'
+                : 'Ta kategoria nie ma obecnie żadnej aktywnej usługi.' ?>
+        </p>
     <?php else: ?>
         <div class="row g-3">
             <?php foreach ($serviceList as $service): ?>

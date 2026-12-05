@@ -67,7 +67,11 @@ services:
   phpmyadmin:
     image: phpmyadmin/phpmyadmin
     container_name: owc-phpmyadmin
-    restart: unless-stopped
+    # Panel bazy wystawiony przez tunel to dziura — w produkcie nie startuje
+    # domyślnie. Włączamy go tylko na czas oceny:
+    #   docker compose --profile tools up -d phpmyadmin
+    restart: "no"
+    profiles: ["tools"]
     ports:
       - "${BIND_ADDR:-127.0.0.1}:8084:80"
     environment:

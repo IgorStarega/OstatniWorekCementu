@@ -3,3 +3,8 @@
 [mysqld]
 character-set-server = utf8mb4
 collation-server = utf8mb4_unicode_ci
+
+# Migracja 010 tworzy funkcje i wyzwalacze. MySQL z włączonym binlogiem
+# wymaga do tego SUPER, chyba że jawnie pozwolimy zaufanym procedurom.
+# Użytkownik aplikacji (app) nie ma SUPER i mieć nie powinien.
+log_bin_trust_function_creators = 1

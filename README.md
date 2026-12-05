@@ -117,7 +117,7 @@ Szczegółowa konfiguracja aplikacji znajduje się w katalogach:
 
 ## Baza danych
 
-System korzysta z relacyjnej bazy danych odpowiedzialnej za przechowywanie informacji związanych z użytkownikami, usługami oraz rezerwacjami. Schemat w `database/database-bez-rekordow.sql` obejmuje **14 tabel aplikacji**; piętnastą tabelą w działającej bazie jest techniczna `schema_migrations`, tworzona przez runner migracji. Krótki opis tabel i indeksów: [`docs/BAZA.md`](docs/BAZA.md).
+System korzysta z relacyjnej bazy danych odpowiedzialnej za przechowywanie informacji związanych z użytkownikami, usługami oraz rezerwacjami. Schemat w `database/database-bez-rekordow.sql` obejmuje **14 tabel aplikacji**, a migracja `010-widoki-triggery-funkcje.sql` dokłada **5 widoków, 6 wyzwalaczy, 4 funkcje i 1 procedurę**. Piętnastą tabelą w działającej bazie jest techniczna `schema_migrations`, tworzona przez runner migracji. Krótki opis tabel i indeksów: [`docs/BAZA.md`](docs/BAZA.md); pełna mapa obiektów i miejsc użycia: [`docs/WIDOKI-WYZWALACZE-FUNKCJE.txt`](docs/WIDOKI-WYZWALACZE-FUNKCJE.txt); dokumentacja techniczna: [`docs/DOKUMENTACJA.md`](docs/DOKUMENTACJA.md).
 
 Baza danych umożliwia między innymi przechowywanie:
 
@@ -133,6 +133,22 @@ Baza danych umożliwia między innymi przechowywanie:
 * dodatkowych informacji przekazanych przez klienta.
 
 Pliki związane z bazą danych znajdują się w katalogu: `database/`
+
+### Widoki i wyzwalacze
+
+* **Widoki (5):** `v_reservation_full` (pełne dane rezerwacji), `v_service_offer`
+  (oferta z licznikami), `v_employee_workload` (obłożenie pracownika),
+  `v_monthly_revenue` (przychód miesięczny), `v_upcoming_visits` (przyszłe wizyty).
+  Używają ich `Reservation`, `Service`, `Stats` i `OfferController`.
+* **Wyzwalacze (6):** dwa pilnują nakładania terminów (INSERT/UPDATE), jeden przerw
+  pracownika, dwa dopisują historię statusów (`status_history`, autor z `@app_user_id`),
+  a `trg_services_before_delete` blokuje usunięcie usługi z rezerwacjami.
+* **Funkcje (4):** `fn_employee_free_minutes`, `fn_service_popularity`,
+  `fn_client_lifetime_value`, `fn_category_active_services`.
+* **Procedura (1):** `sp_reservation_report` zasila dzienny raport w dashboardzie
+  administratora (ostatnie 30 dni).
+* **Świadomie w PHP:** `AvailabilityService::slotsFor()` pozostaje jedynym źródłem
+  algorytmu wolnych slotów; nie dodajemy `sp_free_slots`, żeby nie zdublować logiki.
 
 ---
 
@@ -255,6 +271,25 @@ placeholdera z etapu 1:
 * CTA prowadzące do pełnej oferty.
 
 Pusty stan (`$serviceList === []`) pokazuje czytelny komunikat zamiast białej strony.
+
+---
+
+## Filtr dostępności w ofercie
+
+Oferta (`?page=offer`) ma filtr `available` z wartościami `today`, `7` i `30`
+(puste = wszystkie). Filtr działa po stronie serwera w `OfferController::index()`
+i `OfferController::filterByAvailability()`: dla każdej pary pracownik+usługa
+sprawdza dni z oknem pracy (maks. 7 wywołań `AvailabilityService::slotsFor()`
+na parę) i przerywa na pierwszym wolnym terminie. Kategoria i dostępność są
+zachowywane w linkach, więc `?page=offer&category=1&available=7` działa łącznie.
+
+**Ograniczenie wydajności (świadomy kompromis):** filtr wykonuje 2 zapytania
+na mapę par/okien oraz maks. 7 wywołań `slotsFor()` na parę. Jedno `slotsFor()`
+to ~5 zapytań, więc przy skali demo (~12 usług i ~10 par) najgorszy przypadek
+30 dni to około **350 zapytań na render**. To akceptowalne dla danych demo;
+optymalizacją na przyszłość byłoby jedno zbiorcze zapytanie o zajętość dni
+(wzorzec jak przy `buildCalendar()` w sekcji kalendarza). Test dymny sprawdza,
+że każda usługa pokazana z `available=7` ma niepustą listę slotów w 7 dniach.
 
 ---
 
@@ -492,12 +527,16 @@ Gotowy stos produkcyjny uruchamiany z obrazu GHCR (bez montowania kodu).
 Zawiera `docker-compose.yml`, `.env.example` i `README.md` z instrukcją wdrożenia.
 
 ### `docs/`
-Dokumentacja techniczna oraz materiały związane z projektem. `ERD.md` — aktualny diagram
-(Mermaid, renderuje się na GitHubie) i opis 14 tabel. `BAZA.md` — mapa tabel, kluczy
-i indeksów oraz uzasadnienie decyzji projektowych. [`OBRONA.md`](docs/OBRONA.md) — mapa
-wymagań na kod, scenariusz prezentacji i pytania z odpowiedziami. `ERD.jpg` — wersja
-archiwalna z etapu 1. [`tools/qa-manual.md`](tools/qa-manual.md) — checklista
-przeklikania przed prezentacją.
+Dokumentacja techniczna oraz materiały związane z projektem. [`DOKUMENTACJA.md`](docs/DOKUMENTACJA.md)
+— pełna dokumentacja w strukturze software documentation (przegląd, wymagania,
+architektura, model danych, role, instalacja, konfiguracja, utrzymanie, troubleshooting,
+ograniczenia). [`WIDOKI-WYZWALACZE-FUNKCJE.txt`](docs/WIDOKI-WYZWALACZE-FUNKCJE.txt) —
+opis każdego widoku, wyzwalacza, funkcji i procedury wraz z miejscem użycia w PHP.
+`ERD.md` — aktualny diagram (Mermaid, renderuje się na GitHubie) i opis 14 tabel.
+`BAZA.md` — mapa tabel, kluczy i indeksów oraz uzasadnienie decyzji projektowych.
+[`OBRONA.md`](docs/OBRONA.md) — mapa wymagań na kod, scenariusz prezentacji i pytania
+z odpowiedziami. `ERD.jpg` — wersja archiwalna z etapu 1.
+[`tools/qa-manual.md`](tools/qa-manual.md) — checklista przeklikania przed prezentacją.
 
 ### `public/`
 Publicznie dostępna część aplikacji, z której korzysta użytkownik. `public/index.php`
@@ -734,7 +773,10 @@ przy kolejnym uruchomieniu. `005` dodaje historię zmian statusów rezerwacji (`
 `006` — log operacji administratora (`admin_log`), `007` — dni wolne i urlopy pracowników
 (`employee_days_off`), a `008` — przerwy w godzinach pracy (`employee_breaks`). `009` dodaje indeksy
 `idx_reservations_user_date` i `idx_services_category_active` pod panel klienta i ofertę.
-Po wszystkich migracjach baza ma **14 tabel aplikacji + schema_migrations (tabela techniczna)**.
+`010` dodaje 5 widoków, 6 wyzwalaczy, 4 funkcje i procedurę raportu dziennego; runner
+`tools/migrate.php` rozumie `DELIMITER` i bloki `BEGIN...END`. Po wszystkich migracjach
+baza ma **14 tabel aplikacji + 5 widoków + 6 wyzwalaczy + 4 funkcje + 1 procedurę
++ schema_migrations (tabela techniczna)**.
 
 **(b) Dane są nieważne** — zaczynamy od zera:
 
@@ -745,8 +787,8 @@ Po wszystkich migracjach baza ma **14 tabel aplikacji + schema_migrations (tabel
 
 ## Testy
 
-Automatyczny smoke test to **115 asercji w kodzie** (`grep -c 'pass "' tools/qa-smoke.sh`),
-a w pełnym przebiegu **146/146 PASS** — część asercji powtarzają pętle (role i strony
+Automatyczny smoke test to **116 asercji w kodzie** (`grep -c 'pass "' tools/qa-smoke.sh`),
+a w pełnym przebiegu **147/147 PASS** — część asercji powtarzają pętle (role i strony
 panelu). Zakres: sesja, CSRF, rejestracja z linkiem, weryfikacja, XSS, IDOR (GET i POST),
 trzy role, blokada konta, dostęp do panelu administratora, operacje destrukcyjne,
 paginacja i wyszukiwanie użytkowników, favicon, ochrona własnego konta, schemat bazy,
@@ -755,9 +797,10 @@ wolne, przerwy, statystyki, eksport CSV, proces rezerwacji (kolejność kroków,
 z przeszłości, godzina poza slotami, pracownik nieprzypisany do usługi), stronę główną,
 AJAX `api-slots` (sukces, 403, 422), kalendarz miesiąca, przełożenie wizyty i jego IDOR,
 panel klienta i pracownika oraz znikanie nieaktywnej usługi z oferty. Numeracja kończy
-się na teście 96 — etap 5 dodał 71–96: CSRF na pięciu trasach, IDOR przez POST, walidację
+się na teście 97 — etap 5 dodał 71–97: CSRF na pięciu trasach, IDOR przez POST, walidację
 rejestracji i formularzy admina, błędne daty i nieaktywne usługi, kolizję przy przełożeniu,
-brak wycieku SQL/ścieżek, liczbę tabel, klucze główne i obce oraz nagłówki bezpieczeństwa.
+brak wycieku SQL/ścieżek, liczbę tabel/widoków/triggerów/funkcji, klucze główne i obce,
+nagłówki bezpieczeństwa oraz filtr dostępności oferty (`available=7`).
 Uruchamiamy przeciw działającemu stosowi:
 
 ```bash
@@ -779,7 +822,7 @@ Wynik to `X/Y PASS`; kod wyjścia `1`, gdy cokolwiek padło. Rzeczy wymagające 
 bash tools/qa-smoke.sh
 ```
 
-Wynik: `146/146 PASS`, 0 FAIL, 2 SKIP (115 asercji w kodzie skryptu, resztę dają pętle).
+Wynik: `147/147 PASS`, 0 FAIL, 2 SKIP (116 asercji w kodzie skryptu, resztę dają pętle).
 SKIP-y wymagają przeglądarki lub restartu kontenera — opisane poniżej.
 
 ### Manualnie — czego automat nie sprawdzi

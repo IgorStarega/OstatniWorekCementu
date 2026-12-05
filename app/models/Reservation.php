@@ -64,13 +64,10 @@ class Reservation
     {
         [$where, $params] = $this->buildWhere($filters);
 
+        // Widok ma te same kolumny i JOIN-y co baseSelect(), więc WHERE
+        // zbudowany przez buildWhere() działa bez zmian.
         $statement = $this->pdo->prepare(
-            'SELECT COUNT(*)
-             FROM reservations r
-             JOIN users u       ON u.id  = r.user_id
-             JOIN employees e   ON e.id  = r.employee_id
-             JOIN users eu      ON eu.id = e.user_id
-             JOIN services s    ON s.id  = r.service_id'
+            'SELECT COUNT(*) FROM v_reservation_full r'
             . $where
         );
         $statement->execute($params);
@@ -91,18 +88,17 @@ class Reservation
     }
 
     // Najbliższe rezerwacje na pulpit: od dziś, bez anulowanych.
+    // Widok zwraca własne nazwy kolumn, więc aliasujemy je do kluczy,
+    // których oczekuje widok panelu (id, reservation_date, start_time).
     public function upcoming(int $limit = 5): array
     {
         $statement = $this->pdo->prepare(
-            "SELECT r.id, r.reservation_date, r.start_time, r.status,
-                    CONCAT(u.first_name, ' ', u.last_name) AS client_name,
-                    s.name AS service_name
-             FROM reservations r
-             JOIN users u    ON u.id = r.user_id
-             JOIN services s ON s.id = r.service_id
-             WHERE r.reservation_date >= CURDATE()
-               AND r.status != 'anulowana'
-             ORDER BY r.reservation_date ASC, r.start_time ASC
+            "SELECT reservation_id AS id,
+                    `date` AS reservation_date,
+                    `start` AS start_time,
+                    status, client_name, service_name
+             FROM v_upcoming_visits
+             ORDER BY `date` ASC, `start` ASC
              LIMIT :limit"
         );
         $statement->bindValue(':limit', $limit, PDO::PARAM_INT);
@@ -112,15 +108,14 @@ class Reservation
     }
 
     // Ostatnie rezerwacje — używane na pulpicie, gdy nie ma nadchodzących.
+    // v_upcoming_visits celowo zawiera tylko przyszłość i dziś, więc pełna
+    // historia (także anulowane i przeszłe) pochodzi z v_reservation_full.
     public function recent(int $limit = 5): array
     {
         $statement = $this->pdo->prepare(
             "SELECT r.id, r.reservation_date, r.start_time, r.status,
-                    CONCAT(u.first_name, ' ', u.last_name) AS client_name,
-                    s.name AS service_name
-             FROM reservations r
-             JOIN users u    ON u.id = r.user_id
-             JOIN services s ON s.id = r.service_id
+                    r.client_name, r.service_name
+             FROM v_reservation_full r
              ORDER BY r.reservation_date DESC, r.start_time DESC, r.id DESC
              LIMIT :limit"
         );
@@ -169,6 +164,9 @@ class Reservation
                 return false;
             }
 
+            // Trigger trg_history_after_update zapisuje wpis z @app_user_id.
+            $this->setAppUserId($changedBy);
+
             $statement = $this->pdo->prepare(
                 'UPDATE reservations SET status = :status WHERE id = :id'
             );
@@ -176,8 +174,6 @@ class Reservation
                 'status' => $status,
                 'id'     => $id,
             ]);
-
-            (new StatusHistory($this->pdo))->record($id, $oldStatus, $status, $changedBy);
 
             $this->pdo->commit();
 
@@ -337,6 +333,10 @@ class Reservation
                 return ['ok' => false, 'id' => null, 'error' => 'Ten termin został właśnie zajęty. Wybierz inny.'];
             }
 
+            // Trigger trg_history_after_insert zapisze utworzenie rezerwacji;
+            // @app_user_id wskazuje autora wpisu w status_history.
+            $this->setAppUserId($userId);
+
             // final_price zamrożony: zapisujemy cenę z chwili rezerwacji.
             $statement = $this->pdo->prepare(
                 "INSERT INTO reservations
@@ -357,17 +357,24 @@ class Reservation
             ]);
             $reservationId = (int) $this->pdo->lastInsertId();
 
-            // Start historii na TYM SAMYM połączeniu: StatusHistory::record()
-            // celowo nie otwiera własnej transakcji (PDO nie ma zagnieżdżania),
-            // więc wpis trafi do bazy razem z rezerwacją.
-            (new StatusHistory($this->pdo))->record($reservationId, null, 'oczekująca', $userId);
-
             $this->pdo->commit();
 
             return ['ok' => true, 'id' => $reservationId, 'error' => null];
         } catch (PDOException $exception) {
             if ($this->pdo->inTransaction()) {
                 $this->pdo->rollBack();
+            }
+
+            // SQLSTATE 45000 to nasz własny SIGNAL z triggera (nakładanie
+            // terminu / przerwa). MESSAGE_TEXT jest bezpieczny dla klienta,
+            // więc nie logujemy go jako błędu serwera.
+            if ((string) $exception->getCode() === '45000') {
+                $message = trim((string) ($exception->errorInfo[2] ?? ''));
+                if ($message === '') {
+                    $message = 'Ten termin jest niedostępny. Wybierz inny.';
+                }
+
+                return ['ok' => false, 'id' => null, 'error' => $message];
             }
 
             // Szczegóły tylko do logu — klientowi komunikat bez SQLSTATE.
@@ -437,6 +444,15 @@ class Reservation
         return (int) $statement->fetchColumn() > 0;
     }
 
+    // Zmienna sesji MySQL czytana przez triggery historii (trg_history_after_*).
+    // Ustawiamy ją przed każdym INSERT/UPDATE rezerwacji, bo PDO trzyma jedno
+    // połączenie przez cały request i wartość z poprzedniej operacji zostałaby.
+    private function setAppUserId(?int $userId): void
+    {
+        $statement = $this->pdo->prepare('SET @app_user_id = ?');
+        $statement->execute([$userId]);
+    }
+
     // 'H:i' albo 'H:i:s' -> zawsze 'H:i:s'; niepoprawna godzina -> bez zmian
     // (zapytanie wtedy nic nie znajdzie, co jest bezpieczniejsze niż błąd).
     private static function normalizeTime(string $time): string
@@ -456,21 +472,11 @@ class Reservation
         return ((int) $parts[0]) * 60 + (int) ($parts[1] ?? 0);
     }
 
+    // Definicja JOIN-ów i kolumn jest w widoku v_reservation_full. Alias `r`
+    // pozwala zostawić buildWhere() i ORDER BY bez zmian.
     private function baseSelect(): string
     {
-        return 'SELECT r.id, r.user_id, r.employee_id, r.service_id, r.final_price,
-                       r.reservation_date, r.start_time, r.end_time, r.status, r.comment, r.created_at,
-                       CONCAT(u.first_name, \' \', u.last_name)  AS client_name,
-                       u.email                                 AS client_email,
-                       u.phone                                 AS client_phone,
-                       CONCAT(eu.first_name, \' \', eu.last_name) AS employee_name,
-                       s.name                                  AS service_name,
-                       s.duration_minutes                      AS service_duration
-                FROM reservations r
-                JOIN users u       ON u.id  = r.user_id
-                JOIN employees e   ON e.id  = r.employee_id
-                JOIN users eu      ON eu.id = e.user_id
-                JOIN services s    ON s.id  = r.service_id';
+        return 'SELECT * FROM v_reservation_full r';
     }
 
     // Buduje WHERE i parametry. Każdy warunek ma własny placeholder.
@@ -503,8 +509,10 @@ class Reservation
 
         // Trzy osobne placeholdery — MySQL z natywnymi prepared statements
         // nie pozwala użyć tego samego nazwanego parametru kilka razy.
+        // Widok nie eksponuje u.first_name/u.last_name/s.name, dlatego
+        // korzystamy z gotowych kolumn client_name i service_name.
         if (isset($filters['q']) && is_string($filters['q']) && $filters['q'] !== '') {
-            $conditions[] = '(u.first_name LIKE :q_first OR u.last_name LIKE :q_last OR s.name LIKE :q_service)';
+            $conditions[] = '(r.client_name LIKE :q_first OR r.client_name LIKE :q_last OR r.service_name LIKE :q_service)';
             $like = '%' . $filters['q'] . '%';
             $params['q_first'] = $like;
             $params['q_last'] = $like;
@@ -581,8 +589,8 @@ class Reservation
     }
 
     // Anulowanie przez właściciela: zmiana statusu, nigdy DELETE.
-    // Wiersz blokujemy FOR UPDATE, a StatusHistory dostaje TO SAMO $pdo,
-    // bo PDO nie obsługuje zagnieżdżonych transakcji.
+    // Wiersz blokujemy FOR UPDATE, a historię dopisuje trigger w tej samej
+    // transakcji (nie ma ręcznego INSERT-a, więc nie powstają duplikaty).
     public function cancel(int $id, int $userId): array
     {
         try {
@@ -620,6 +628,9 @@ class Reservation
                 return ['ok' => false, 'error' => 'Nie można anulować wizyty, która już się rozpoczęła.'];
             }
 
+            // Trigger trg_history_after_update zapisze zmianę statusu.
+            $this->setAppUserId($userId);
+
             $statement = $this->pdo->prepare(
                 "UPDATE reservations
                  SET status = 'anulowana'
@@ -629,8 +640,6 @@ class Reservation
                 'id'      => $id,
                 'user_id' => $userId,
             ]);
-
-            (new StatusHistory($this->pdo))->record($id, $oldStatus, 'anulowana', $userId);
 
             $this->pdo->commit();
 
@@ -742,6 +751,10 @@ class Reservation
                 return ['ok' => false, 'error' => 'Ten termin jest zajęty.'];
             }
 
+            // Trigger after-update zapisze wpis tylko przy zmianie statusu —
+            // przełożenie samo w sobie nie tworzy nowej pozycji historii.
+            $this->setAppUserId($userId);
+
             $statement = $this->pdo->prepare(
                 'UPDATE reservations
                  SET reservation_date = :date, start_time = :start_time, end_time = :end_time
@@ -755,16 +768,22 @@ class Reservation
                 'user_id'    => $userId,
             ]);
 
-            // Historia na TYM SAMYM połączeniu — record() nie otwiera
-            // własnej transakcji, więc wpis jest atomowy z UPDATE.
-            (new StatusHistory($this->pdo))->record($id, $status, $status, $userId);
-
             $this->pdo->commit();
 
             return ['ok' => true, 'id' => $id, 'error' => null];
         } catch (PDOException $exception) {
             if ($this->pdo->inTransaction()) {
                 $this->pdo->rollBack();
+            }
+
+            // SIGNAL z triggera (np. przerwa pracownika) ma bezpieczny tekst.
+            if ((string) $exception->getCode() === '45000') {
+                $message = trim((string) ($exception->errorInfo[2] ?? ''));
+                if ($message === '') {
+                    $message = 'Ten termin jest zajęty. Wybierz inny.';
+                }
+
+                return ['ok' => false, 'error' => $message];
             }
 
             error_log('Reservation::reschedule: ' . $exception->getMessage());

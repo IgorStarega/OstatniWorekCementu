@@ -383,7 +383,9 @@ else
     fail "18b. schema_migrations zawiera wszystkie migracje z katalogu" "w bazie: $(printf '%s' "$APPLIED_MIGS" | tr '\n' ' ')"
 fi
 
-# --- 19. Migracje idempotentne (002–008, dwa razy) -----------------------
+# --- 19. Migracje idempotentne (002–010, dwa razy) -----------------------
+# 010 zawiera DELIMITER i bloki BEGIN...END, więc test sprawdza też, że
+# plik działa przez zwykłego klienta mysql (nie tylko przez migrate.php).
 MIG_OUT="$TMP/mig.txt"
 for _ in 1 2; do
     for migration in \
@@ -393,16 +395,20 @@ for _ in 1 2; do
         005-historia-statusow.sql \
         006-log-administratora.sql \
         007-dni-wolne.sql \
-        008-przerwy.sql; do
-        docker compose exec -T "$DB_SERVICE" sh -c \
-            'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"' \
+        008-przerwy.sql \
+        009-indeksy.sql \
+        010-widoki-triggery-funkcje.sql; do
+        # Te same uprawnienia co runner w kontenerze app (konto aplikacji,
+        # nie root) — inaczej test nie wykryłby braku SUPER przy funkcjach.
+        docker compose exec -T "$DB_SERVICE" \
+            mysql -u"$DB_USER" -p"$DB_PASS" "$DB_NAME" \
             < "database/migrations/$migration" >>"$MIG_OUT" 2>&1
     done
 done
 if ! grep -qi 'ERROR' "$MIG_OUT"; then
-    pass "19. Migracje 002–008 idempotentne (dwa przebiegi)"
+    pass "19. Migracje 002–010 idempotentne (dwa przebiegi)"
 else
-    fail "19. Migracje 002–008 idempotentne (dwa przebiegi)" "$(grep -i 'ERROR' "$MIG_OUT" | head -1)"
+    fail "19. Migracje 002–010 idempotentne (dwa przebiegi)" "$(grep -i 'ERROR' "$MIG_OUT" | head -1)"
 fi
 
 # --- 20. Retencja email_sends -------------------------------------------
@@ -1042,12 +1048,16 @@ else
 fi
 dbq "UPDATE services SET is_active = 1 WHERE id = 12" >/dev/null 2>&1
 
-# --- 56. Dane testowe: istnieje wizyta na dziś ---------------------------
+# --- 56. Dane testowe: wizyta na dziś albo brak okien w ten dzień --------
+# Seed dodaje wizytę "na dziś" tylko wtedy, gdy ktoś pracuje w bieżącym
+# dniu tygodnia. W weekend test nie może wymagać rezerwacji na CURDATE().
 TODAY_RES=$(dbq "SELECT COUNT(*) FROM reservations WHERE reservation_date = CURDATE() AND status <> 'anulowana'")
-if [ "${TODAY_RES:-0}" -ge 1 ]; then
-    pass "56. Dane testowe: istnieje wizyta na dziś"
+TODAY_WINDOW=$(dbq "SELECT COUNT(*) FROM employee_availability WHERE day_of_week = ((DAYOFWEEK(CURDATE()) + 5) % 7) + 1")
+if [ "${TODAY_RES:-0}" -ge 1 ] || [ "${TODAY_WINDOW:-0}" -eq 0 ]; then
+    pass "56. Dane testowe: wizyta na dziś albo brak okien pracowników"
 else
-    fail "56. Dane testowe: istnieje wizyta na dziś" "0 rezerwacji na CURDATE()"
+    fail "56. Dane testowe: wizyta na dziś albo brak okien pracowników" \
+        "0 rezerwacji na CURDATE(), choć są okna pracy"
 fi
 
 # --- 56b. Każda rezerwacja wypada w dzień z oknem pracy pracownika -------
@@ -1132,13 +1142,14 @@ else
 fi
 
 # --- 64. Przerwa realnie odejmuje sloty ---------------------------------
-# Piotr ma przerwę 11:00-11:15; dokładamy tymczasową 12:00-12:30 i
-# sprawdzamy, że 4-godzinna usługa nie startuje w jej środku.
-NEXT_MONDAY=$(date -d 'next monday' +%F)
+# Dokładamy Piotrowi tymczasową przerwę 12:00-12:30 we wtorek (poniedziałek
+# ma w seedzie aktywną rezerwację 09:00-13:00) i sprawdzamy, że 4-godzinna
+# usługa nie startuje w jej środku.
+NEXT_TUESDAY=$(date -d 'next tuesday' +%F)
 dbq "DELETE FROM employee_breaks WHERE label = 'QA przerwa'" >/dev/null 2>&1
 dbq "INSERT INTO employee_breaks (employee_id, day_of_week, start_time, end_time, label)
-     VALUES (2, 1, '12:00:00', '12:30:00', 'QA przerwa')" >/dev/null 2>&1
-code=$(req GET "$BASE_URL/?page=api-slots&employee_id=2&service_id=3&date=$NEXT_MONDAY" \
+     VALUES (2, 2, '12:00:00', '12:30:00', 'QA przerwa')" >/dev/null 2>&1
+code=$(req GET "$BASE_URL/?page=api-slots&employee_id=2&service_id=3&date=$NEXT_TUESDAY" \
     -b "$JAR_ANNA" -c "$JAR_ANNA")
 BREAK_OK=no
 if [ "$code" = "200" ] \
@@ -1677,19 +1688,34 @@ else
     pass "92. .env nie jest w repozytorium"
 fi
 
-# 93. Liczba tabel aplikacji = 14 (bez technicznej schema_migrations).
+# 93. Liczba obiektów: 14 tabel bazowych (bez schema_migrations),
+# 5 widoków, 6 wyzwalaczy, 4 funkcje i 1 procedura z migracji 010.
 APP_TABLES=$(dbq "SELECT COUNT(*) FROM information_schema.TABLES
-    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME <> 'schema_migrations'")
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME <> 'schema_migrations'
+      AND TABLE_TYPE = 'BASE TABLE'")
+APP_VIEWS=$(dbq "SELECT COUNT(*) FROM information_schema.VIEWS
+    WHERE TABLE_SCHEMA = DATABASE()")
+APP_TRIGGERS=$(dbq "SELECT COUNT(*) FROM information_schema.TRIGGERS
+    WHERE TRIGGER_SCHEMA = DATABASE()")
+APP_FUNCTIONS=$(dbq "SELECT COUNT(*) FROM information_schema.ROUTINES
+    WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_TYPE = 'FUNCTION'")
+APP_PROCEDURES=$(dbq "SELECT COUNT(*) FROM information_schema.ROUTINES
+    WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_TYPE = 'PROCEDURE'")
 DDL_TABLES=$(grep -c 'CREATE TABLE' database/database-bez-rekordow.sql)
-if [ "$APP_TABLES" = "14" ] && [ "$DDL_TABLES" = "14" ]; then
-    pass "93. baza i DDL mają 14 tabel aplikacji"
+if [ "$APP_TABLES" = "14" ] && [ "$DDL_TABLES" = "14" ] \
+   && [ "$APP_VIEWS" = "5" ] && [ "$APP_TRIGGERS" = "6" ] \
+   && [ "$APP_FUNCTIONS" = "4" ] && [ "$APP_PROCEDURES" = "1" ]; then
+    pass "93. baza: 14 tabel, 5 widoków, 6 triggerów, 4 funkcje, 1 procedura"
 else
-    fail "93. baza i DDL mają 14 tabel aplikacji" "baza=$APP_TABLES DDL=$DDL_TABLES"
+    fail "93. baza: 14 tabel, 5 widoków, 6 triggerów, 4 funkcje, 1 procedura" \
+        "tabele=$APP_TABLES DDL=$DDL_TABLES widoki=$APP_VIEWS triggery=$APP_TRIGGERS funkcje=$APP_FUNCTIONS procedury=$APP_PROCEDURES"
 fi
 
-# 94. Każda tabela ma klucz główny.
+# 94. Każda tabela bazowa ma klucz główny (widoki nie mają PK).
 NO_PK=$(dbq "SELECT COUNT(*) FROM information_schema.TABLES t
     WHERE t.TABLE_SCHEMA = DATABASE()
+      AND t.TABLE_TYPE = 'BASE TABLE'
       AND NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS s
                       WHERE s.TABLE_SCHEMA = t.TABLE_SCHEMA
                         AND s.TABLE_NAME = t.TABLE_NAME
@@ -1700,9 +1726,12 @@ else
     fail "94. każda tabela ma klucz główny" "tabele bez PK: $NO_PK"
 fi
 
-# 95. Kolumny *_id mają klucz obcy (poza polimorficznym admin_log.entity_id).
+# 95. Kolumny *_id w tabelach bazowych mają FK (widoki tylko dziedziczą nazwy).
 NO_FK=$(dbq "SELECT COUNT(*) FROM information_schema.COLUMNS c
+    JOIN information_schema.TABLES t
+      ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
     WHERE c.TABLE_SCHEMA = DATABASE()
+      AND t.TABLE_TYPE = 'BASE TABLE'
       AND c.COLUMN_NAME LIKE '%\\_id'
       AND NOT EXISTS (SELECT 1 FROM information_schema.KEY_COLUMN_USAGE k
                       WHERE k.TABLE_SCHEMA = c.TABLE_SCHEMA
@@ -1724,6 +1753,75 @@ if grep -qi '^x-content-type-options: nosniff' "$TMP/hdr" \
     pass "96. nagłówki bezpieczeństwa (CSP, nosniff, referrer) są wysyłane"
 else
     fail "96. nagłówki bezpieczeństwa (CSP, nosniff, referrer) są wysyłane" "brak nagłówka"
+fi
+
+# 97. Filtr dostępności oferty: 200, a każda pokazana usługa ma wolny slot
+# w ciągu 7 dni. Sprawdzamy panel po stronie serwera (GET), nie JS.
+code=$(req GET "$BASE_URL/?page=offer&available=7")
+SERVICE_IDS=$(grep -oP 'page=service&amp;id=\K[0-9]+' "$TMP/body" | sort -u | tr '\n' ',' | sed 's/,$//')
+if [ "$code" = "200" ] && [ -n "$SERVICE_IDS" ] \
+   && ! grep -qE 'Fatal error|Warning|Notice' "$TMP/body"; then
+    SLOT_RESULT=$(docker compose exec -T -e OFFER_SERVICE_IDS="$SERVICE_IDS" app php <<'PHP'
+<?php
+require '/var/www/html/app/models/Database.php';
+require '/var/www/html/app/models/EmployeeAvailability.php';
+require '/var/www/html/app/models/EmployeeBreak.php';
+require '/var/www/html/app/models/EmployeeDayOff.php';
+require '/var/www/html/app/services/AvailabilityService.php';
+
+date_default_timezone_set('Europe/Warsaw');
+$config = require '/var/www/html/config/config.php';
+$pdo = Database::connect($config['db']);
+$availability = new AvailabilityService($pdo);
+
+$ids = array_filter(array_map('intval', explode(',', (string) getenv('OFFER_SERVICE_IDS'))));
+$bad = [];
+
+foreach ($ids as $serviceId) {
+    $statement = $pdo->prepare(
+        'SELECT es.employee_id
+         FROM employee_services es
+         JOIN employees e ON e.id = es.employee_id
+         JOIN users u ON u.id = e.user_id
+         WHERE es.service_id = :service_id AND e.is_active = 1 AND u.is_active = 1'
+    );
+    $statement->execute(['service_id' => $serviceId]);
+    $employees = $statement->fetchAll(PDO::FETCH_COLUMN);
+
+    $hasSlot = false;
+    foreach ($employees as $employeeId) {
+        for ($offset = 0; $offset < 7; $offset++) {
+            $date = date('Y-m-d', strtotime('+' . $offset . ' day'));
+            if ($availability->slotsFor((int) $employeeId, $serviceId, $date) !== []) {
+                $hasSlot = true;
+                break 2;
+            }
+        }
+    }
+
+    if (!$hasSlot) {
+        $bad[] = (string) $serviceId;
+    }
+}
+
+if ($bad === []) {
+    echo "OK\n";
+    exit(0);
+}
+
+echo 'BRAK SLOTÓW: ' . implode(',', $bad) . "\n";
+exit(1);
+PHP
+)
+    if [ "$SLOT_RESULT" = "OK" ]; then
+        pass "97. oferta available=7: każda usługa ma wolny slot w 7 dniach"
+    else
+        fail "97. oferta available=7: każda usługa ma wolny slot w 7 dniach" \
+            "$(printf '%s' "$SLOT_RESULT" | tr '\n' ' ')"
+    fi
+else
+    fail "97. oferta available=7: każda usługa ma wolny slot w 7 dniach" \
+        "kod=$code usługi='${SERVICE_IDS:-brak}'"
 fi
 
 # --- testy wymagające przeglądarki lub restartu kontenera ----------------

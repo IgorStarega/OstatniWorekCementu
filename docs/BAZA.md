@@ -78,7 +78,9 @@ a `AvailabilityService` odejmuje przerwy od wygenerowanych slotów. Dodatkowo
 
 ## Migracje
 
-Numerowane pliki `002`–`009` są idempotentne: przed `ALTER`/`CREATE INDEX` sprawdzają
-`information_schema`, a runner zapisuje wersje w `schema_migrations`. `database.sql`
-zawiera już wszystkie zmiany, więc świeży import nie wymaga migracji (entrypoint i tak
-je uruchomi i pominie wykonane wersje).
+Numerowane pliki `002`–`010` są idempotentne: przed `ALTER`/`CREATE INDEX` sprawdzają
+`information_schema`, a runner zapisuje wersje w `schema_migrations`. `010` dodaje
+5 widoków, 6 wyzwalaczy, 4 funkcje i procedurę raportu dziennego; runner rozumie
+`DELIMITER` i bloki `BEGIN...END`. `database.sql` zawiera tabele i widoki oraz dane
+demo, a wyzwalacze/funkcje/procedurę tworzy runner jako konto aplikacji (żeby definerem
+nie był root). Szczegółowy opis obiektów: [`WIDOKI-WYZWALACZE-FUNKCJE.txt`](WIDOKI-WYZWALACZE-FUNKCJE.txt).
