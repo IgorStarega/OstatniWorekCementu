@@ -1,0 +1,204 @@
+WIDOKI, WYZWALACZE, FUNKCJE I PROCEDURA — OstatniWorekCementu
+================================================================
+
+Plik źródłowy obiektów:
+  database/migrations/010-widoki-triggery-funkcje.sql
+
+Numeracja linii w tym dokumencie dotyczy wersji plików z commita kończącego
+etap 5. Po większych zmianach linie mogą się przesunąć — nazwy metod i plików
+są stabilnym punktem odniesienia.
+
+
+1. WIDOKI (5)
+================================================================
+
+1.1. v_reservation_full
+  Typ:        widok
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:28
+  Po co:      pełne dane rezerwacji (klient, pracownik, usługa) w jednym miejscu,
+              dokładnie te same kolumny co dawne Reservation::baseSelect().
+  Użycie:     app/models/Reservation.php
+                - Reservation::baseSelect()          (linia 477)
+                - Reservation::count()               (linia 63)
+                - Reservation::recent()              (linia 113)
+  Bez niego:  każdy model/kontroler musiałby powtarzać cztery JOIN-y, a lista
+              i licznik mogłyby się rozjechać po dodaniu nowej kolumny.
+
+1.2. v_service_offer
+  Typ:        widok
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:55
+  Po co:      oferta publiczna z nazwą kategorii, liczbą aktywnych pracowników
+              wykonujących usługę i liczbą nieanulowanych rezerwacji.
+  Użycie:     app/models/Service.php
+                - Service::allActive()               (linia 47, zapytanie w 51)
+              app/controllers/OfferController.php
+                - OfferController::index()           (linia 14, przez allActive)
+              app/controllers/HomeController.php
+                - HomeController::index()            (linia 15, przez allActive)
+  Bez niego:  oferta i strona główna robiłyby JOIN z kategorią oraz dwa
+              podzapytania licznikowe w każdym wywołaniu.
+
+1.3. v_employee_workload
+  Typ:        widok
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:85
+  Po co:      obłożenie pracownika: liczba usług, wszystkich rezerwacji,
+              zrealizowanych i zajętych minut (bez anulowanych).
+  Użycie:     app/models/Stats.php
+                - Stats::workload()                  (linia 144, zapytanie w 148)
+  Bez niego:  panel administratora liczyłby agregaty w osobnym zapytaniu
+              z GROUP BY i traciłby gotowe kolumny dla przyszłych raportów.
+
+1.4. v_monthly_revenue
+  Typ:        widok
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:117
+  Po co:      miesięczna agregacja rezerwacji i przychodu (rok, miesiąc
+              w formacie YYYY-MM, liczba rezerwacji, przychód zrealizowany
+              i w toku).
+  Użycie:     app/models/Stats.php
+                - Stats::monthlyStats()              (linia 104, zapytanie w 109)
+  Bez niego:  Stats::monthlyStats() powtarzałby CASE WHEN i zakres dat;
+              zmiana definicji miesiąca wymagałaby edycji PHP.
+
+1.5. v_upcoming_visits
+  Typ:        widok
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:129
+  Po co:      przyszłe i dzisiejsze wizyty bez anulowanych, z nazwami klienta,
+              pracownika i usługi.
+  Użycie:     app/models/Reservation.php
+                - Reservation::upcoming()            (linia 93, zapytanie w 100)
+  Bez niego:  dashboard administratora powtarzałby warunek daty i JOIN-y
+              w każdym miejscu, które pokazuje najbliższe wizyty.
+  Uwaga:      Reservation::recent() (linia 113) celowo czyta v_reservation_full,
+              bo v_upcoming_visits nie zawiera przeszłości ani anulowanych.
+
+
+2. WYZWALACZE (6)
+================================================================
+
+2.1. trg_reservations_no_overlap_ins
+  Typ:        BEFORE INSERT ON reservations
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:166
+  Po co:      odrzuca INSERT rezerwacji nachodzącej na inną rezerwację tego
+              pracownika tego dnia (status inny niż 'anulowana').
+  Użycie:     app/models/Reservation.php
+                - Reservation::create()              (linia 194)
+              PHP ustawia @app_user_id w Reservation::setAppUserId() (linia 450).
+  Bez niego:  bezpośredni INSERT poza aplikacją mógłby zapisać podwójny termin;
+              kontrola hasConflict() działa tylko w PHP.
+
+2.2. trg_reservations_no_overlap_upd
+  Typ:        BEFORE UPDATE ON reservations
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:185
+  Po co:      to samo przy UPDATE, z warunkiem id <> NEW.id, żeby własny
+              wiersz nie blokował siebie.
+  Użycie:     app/models/Reservation.php
+                - Reservation::reschedule()          (linia 661)
+              (dotyczy też każdego UPDATE rezerwacji wykonanego poza PHP).
+  Bez niego:  przełożenie wizyty lub ręczny UPDATE mógłby wprowadzić nakładanie
+              mimo kontroli hasConflict().
+
+2.3. trg_reservations_break_ins
+  Typ:        BEFORE INSERT ON reservations
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:206
+  Po co:      odrzuca termin nachodzący na przerwę pracownika;
+              day_of_week = WEEKDAY(data) + 1, bo baza używa 1 = poniedziałek.
+  Użycie:     app/models/Reservation.php
+                - Reservation::create()              (linia 194)
+  Bez niego:  przerwa byłaby respektowana tylko przez AvailabilityService,
+              więc zapis poza formularzem mógłby ją ominąć.
+
+2.4. trg_history_after_insert
+  Typ:        AFTER INSERT ON reservations
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:225
+  Po co:      dopisuje utworzenie rezerwacji do status_history
+              (old_status = NULL, new_status = NEW.status, changed_by = @app_user_id).
+  Użycie:     app/models/Reservation.php
+                - Reservation::create()              (linia 194)
+                - Reservation::setAppUserId()        (linia 450)
+  Bez niego:  nowa rezerwacja nie miałaby pierwszego wpisu historii, a ręczny
+              INSERT w PHP mógłby się zdublować z triggerem.
+
+2.5. trg_history_after_update
+  Typ:        AFTER UPDATE ON reservations
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:243
+  Po co:      dopisuje zmianę statusu tylko wtedy, gdy OLD.status <> NEW.status.
+  Użycie:     app/models/Reservation.php
+                - Reservation::updateStatus()        (linia 131)
+                - Reservation::cancel()              (linia 594)
+                - Reservation::setAppUserId()        (linia 450)
+  Bez niego:  historia statusów byłaby zależna od tego, czy każda ścieżka PHP
+              pamięta o ręcznym record(); część zmian nie zostawiłaby śladu.
+
+2.6. trg_services_before_delete
+  Typ:        BEFORE DELETE ON services
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:264
+  Po co:      blokuje usunięcie usługi, która ma rezerwacje (obrona w głąb).
+  Użycie:     app/controllers/AdminController.php
+                - AdminController::services()        (linia 154; akcja delete
+                  w linii 174, wywołanie w linii 186)
+              app/models/Service.php
+                - Service::delete()                  (linia 134)
+  Bez niego:  tylko PHP pilnowałby FK RESTRICT; ręczny DELETE dałby mniej
+              czytelny błąd bazy zamiast komunikatu domenowego.
+
+
+3. FUNKCJE (4)
+================================================================
+
+3.1. fn_employee_free_minutes(p_employee_id INT, p_date DATE) RETURNS INT
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:298
+  Po co:      wolne minuty w oknie pracy minus rezerwacje (bez anulowanych)
+              i przerwy; jedno zapytanie z podzapytaniami, bez pętli.
+  Użycie:     brak bezpośredniego wywołania w PHP — funkcja jest dostępna dla
+              raportów SQL i przyszłego panelu obłożenia.
+  Bez niego:  raport musiałby liczyć okno, rezerwacje i przerwy w PHP lub
+              w osobnym, powtarzalnym zapytaniu.
+
+3.2. fn_service_popularity(p_service_id INT) RETURNS INT
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:328
+  Po co:      liczba nieanulowanych rezerwacji usługi.
+  Użycie:     brak bezpośredniego wywołania w PHP; v_service_offer ma własny
+              licznik reservations_total, a Stats::topServices() zostaje na
+              JOIN-ach zgodnie z wymaganiem.
+  Bez niego:  każde zapytanie o popularność powtarzałoby COUNT + warunek statusu.
+
+3.3. fn_client_lifetime_value(p_user_id INT) RETURNS DECIMAL(10,2)
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:341
+  Po co:      suma final_price zrealizowanych rezerwacji klienta.
+  Użycie:     brak bezpośredniego wywołania w PHP; funkcja jest gotowa dla
+              przyszłego widoku klienta w panelu administratora.
+  Bez niego:  LTV trzeba by liczyć osobnym zapytaniem w każdym kontrolerze.
+
+3.4. fn_category_active_services(p_category_id INT) RETURNS INT
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:354
+  Po co:      liczba aktywnych usług w kategorii.
+  Użycie:     brak bezpośredniego wywołania w PHP; ServiceCategory liczy
+              usługi zapytaniem zbiorczym.
+  Bez niego:  pojedyncze sprawdzenie kategorii wymagałoby dodatkowego COUNT.
+
+Wszystkie funkcje są DETERMINISTIC READS SQL DATA, żeby działały przy
+włączonym binlogu bez nadawania kontu aplikacji SUPER
+(log_bin_trust_function_creators = 1 w config/mysql/custom.cnf).
+
+
+4. PROCEDURA (1)
+================================================================
+
+4.1. sp_reservation_report(IN p_from DATE, IN p_to DATE)
+  Definicja:  database/migrations/010-widoki-triggery-funkcje.sql:368
+  Po co:      dzienny raport: data, liczba rezerwacji, liczba zrealizowanych,
+              przychód zrealizowanych.
+  Użycie:     app/controllers/AdminController.php
+                - AdminController::dashboard()       (linia 13, CALL w linii 28)
+              app/views/admin/dashboard.php
+                - sekcja "Raport dzienny — ostatnie 30 dni"
+  Bez niego:  dashboard musiałby robić GROUP BY po dacie w PHP albo w osobnym
+              zapytaniu, a format raportu nie byłby współdzielony.
+
+4.2. sp_free_slots — ŚWIADOMIE NIE DODANO
+  Powód:      algorytm wolnych slotów (okno pracy, dzień wolny, przerwy,
+              rezerwacje, siatka co 15 minut, dzisiejsze minione godziny)
+              jest w app/services/AvailabilityService.php::slotsFor().
+              Druga implementacja w SQL byłaby drugim źródłem prawdy i groziłaby
+              rozjechaniem się z formularzem, AJAX-em i kalendarzem.
+              Dlatego logika pozostaje w PHP, a baza dostarcza tylko dane.
