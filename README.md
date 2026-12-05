@@ -258,6 +258,25 @@ Pusty stan (`$serviceList === []`) pokazuje czytelny komunikat zamiast białej s
 
 ---
 
+## Filtr dostępności w ofercie
+
+Oferta (`?page=offer`) ma filtr `available` z wartościami `today`, `7` i `30`
+(puste = wszystkie). Filtr działa po stronie serwera w `OfferController::index()`
+i `OfferController::filterByAvailability()`: dla każdej pary pracownik+usługa
+sprawdza dni z oknem pracy (maks. 7 wywołań `AvailabilityService::slotsFor()`
+na parę) i przerywa na pierwszym wolnym terminie. Kategoria i dostępność są
+zachowywane w linkach, więc `?page=offer&category=1&available=7` działa łącznie.
+
+**Ograniczenie wydajności (świadomy kompromis):** filtr wykonuje 2 zapytania
+na mapę par/okien oraz maks. 7 wywołań `slotsFor()` na parę. Jedno `slotsFor()`
+to ~5 zapytań, więc przy skali demo (~12 usług i ~10 par) najgorszy przypadek
+30 dni to około **350 zapytań na render**. To akceptowalne dla danych demo;
+optymalizacją na przyszłość byłoby jedno zbiorcze zapytanie o zajętość dni
+(wzorzec jak przy `buildCalendar()` w sekcji kalendarza). Test dymny sprawdza,
+że każda usługa pokazana z `available=7` ma niepustą listę slotów w 7 dniach.
+
+---
+
 ## AJAX — wolne terminy
 
 Endpoint `/?page=api-slots` (`ApiController::slots()`) jest drugim punktem wejścia

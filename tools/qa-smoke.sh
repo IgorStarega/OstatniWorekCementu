@@ -398,8 +398,10 @@ for _ in 1 2; do
         008-przerwy.sql \
         009-indeksy.sql \
         010-widoki-triggery-funkcje.sql; do
-        docker compose exec -T "$DB_SERVICE" sh -c \
-            'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"' \
+        # Te same uprawnienia co runner w kontenerze app (konto aplikacji,
+        # nie root) — inaczej test nie wykryłby braku SUPER przy funkcjach.
+        docker compose exec -T "$DB_SERVICE" \
+            mysql -u"$DB_USER" -p"$DB_PASS" "$DB_NAME" \
             < "database/migrations/$migration" >>"$MIG_OUT" 2>&1
     done
 done
@@ -1046,12 +1048,16 @@ else
 fi
 dbq "UPDATE services SET is_active = 1 WHERE id = 12" >/dev/null 2>&1
 
-# --- 56. Dane testowe: istnieje wizyta na dziś ---------------------------
+# --- 56. Dane testowe: wizyta na dziś albo brak okien w ten dzień --------
+# Seed dodaje wizytę "na dziś" tylko wtedy, gdy ktoś pracuje w bieżącym
+# dniu tygodnia. W weekend test nie może wymagać rezerwacji na CURDATE().
 TODAY_RES=$(dbq "SELECT COUNT(*) FROM reservations WHERE reservation_date = CURDATE() AND status <> 'anulowana'")
-if [ "${TODAY_RES:-0}" -ge 1 ]; then
-    pass "56. Dane testowe: istnieje wizyta na dziś"
+TODAY_WINDOW=$(dbq "SELECT COUNT(*) FROM employee_availability WHERE day_of_week = ((DAYOFWEEK(CURDATE()) + 5) % 7) + 1")
+if [ "${TODAY_RES:-0}" -ge 1 ] || [ "${TODAY_WINDOW:-0}" -eq 0 ]; then
+    pass "56. Dane testowe: wizyta na dziś albo brak okien pracowników"
 else
-    fail "56. Dane testowe: istnieje wizyta na dziś" "0 rezerwacji na CURDATE()"
+    fail "56. Dane testowe: wizyta na dziś albo brak okien pracowników" \
+        "0 rezerwacji na CURDATE(), choć są okna pracy"
 fi
 
 # --- 56b. Każda rezerwacja wypada w dzień z oknem pracy pracownika -------
@@ -1136,13 +1142,14 @@ else
 fi
 
 # --- 64. Przerwa realnie odejmuje sloty ---------------------------------
-# Piotr ma przerwę 11:00-11:15; dokładamy tymczasową 12:00-12:30 i
-# sprawdzamy, że 4-godzinna usługa nie startuje w jej środku.
-NEXT_MONDAY=$(date -d 'next monday' +%F)
+# Dokładamy Piotrowi tymczasową przerwę 12:00-12:30 we wtorek (poniedziałek
+# ma w seedzie aktywną rezerwację 09:00-13:00) i sprawdzamy, że 4-godzinna
+# usługa nie startuje w jej środku.
+NEXT_TUESDAY=$(date -d 'next tuesday' +%F)
 dbq "DELETE FROM employee_breaks WHERE label = 'QA przerwa'" >/dev/null 2>&1
 dbq "INSERT INTO employee_breaks (employee_id, day_of_week, start_time, end_time, label)
-     VALUES (2, 1, '12:00:00', '12:30:00', 'QA przerwa')" >/dev/null 2>&1
-code=$(req GET "$BASE_URL/?page=api-slots&employee_id=2&service_id=3&date=$NEXT_MONDAY" \
+     VALUES (2, 2, '12:00:00', '12:30:00', 'QA przerwa')" >/dev/null 2>&1
+code=$(req GET "$BASE_URL/?page=api-slots&employee_id=2&service_id=3&date=$NEXT_TUESDAY" \
     -b "$JAR_ANNA" -c "$JAR_ANNA")
 BREAK_OK=no
 if [ "$code" = "200" ] \
@@ -1705,9 +1712,10 @@ else
         "tabele=$APP_TABLES DDL=$DDL_TABLES widoki=$APP_VIEWS triggery=$APP_TRIGGERS funkcje=$APP_FUNCTIONS procedury=$APP_PROCEDURES"
 fi
 
-# 94. Każda tabela ma klucz główny.
+# 94. Każda tabela bazowa ma klucz główny (widoki nie mają PK).
 NO_PK=$(dbq "SELECT COUNT(*) FROM information_schema.TABLES t
     WHERE t.TABLE_SCHEMA = DATABASE()
+      AND t.TABLE_TYPE = 'BASE TABLE'
       AND NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS s
                       WHERE s.TABLE_SCHEMA = t.TABLE_SCHEMA
                         AND s.TABLE_NAME = t.TABLE_NAME
@@ -1718,9 +1726,12 @@ else
     fail "94. każda tabela ma klucz główny" "tabele bez PK: $NO_PK"
 fi
 
-# 95. Kolumny *_id mają klucz obcy (poza polimorficznym admin_log.entity_id).
+# 95. Kolumny *_id w tabelach bazowych mają FK (widoki tylko dziedziczą nazwy).
 NO_FK=$(dbq "SELECT COUNT(*) FROM information_schema.COLUMNS c
+    JOIN information_schema.TABLES t
+      ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
     WHERE c.TABLE_SCHEMA = DATABASE()
+      AND t.TABLE_TYPE = 'BASE TABLE'
       AND c.COLUMN_NAME LIKE '%\\_id'
       AND NOT EXISTS (SELECT 1 FROM information_schema.KEY_COLUMN_USAGE k
                       WHERE k.TABLE_SCHEMA = c.TABLE_SCHEMA
@@ -1742,6 +1753,75 @@ if grep -qi '^x-content-type-options: nosniff' "$TMP/hdr" \
     pass "96. nagłówki bezpieczeństwa (CSP, nosniff, referrer) są wysyłane"
 else
     fail "96. nagłówki bezpieczeństwa (CSP, nosniff, referrer) są wysyłane" "brak nagłówka"
+fi
+
+# 97. Filtr dostępności oferty: 200, a każda pokazana usługa ma wolny slot
+# w ciągu 7 dni. Sprawdzamy panel po stronie serwera (GET), nie JS.
+code=$(req GET "$BASE_URL/?page=offer&available=7")
+SERVICE_IDS=$(grep -oP 'page=service&amp;id=\K[0-9]+' "$TMP/body" | sort -u | tr '\n' ',' | sed 's/,$//')
+if [ "$code" = "200" ] && [ -n "$SERVICE_IDS" ] \
+   && ! grep -qE 'Fatal error|Warning|Notice' "$TMP/body"; then
+    SLOT_RESULT=$(docker compose exec -T -e OFFER_SERVICE_IDS="$SERVICE_IDS" app php <<'PHP'
+<?php
+require '/var/www/html/app/models/Database.php';
+require '/var/www/html/app/models/EmployeeAvailability.php';
+require '/var/www/html/app/models/EmployeeBreak.php';
+require '/var/www/html/app/models/EmployeeDayOff.php';
+require '/var/www/html/app/services/AvailabilityService.php';
+
+date_default_timezone_set('Europe/Warsaw');
+$config = require '/var/www/html/config/config.php';
+$pdo = Database::connect($config['db']);
+$availability = new AvailabilityService($pdo);
+
+$ids = array_filter(array_map('intval', explode(',', (string) getenv('OFFER_SERVICE_IDS'))));
+$bad = [];
+
+foreach ($ids as $serviceId) {
+    $statement = $pdo->prepare(
+        'SELECT es.employee_id
+         FROM employee_services es
+         JOIN employees e ON e.id = es.employee_id
+         JOIN users u ON u.id = e.user_id
+         WHERE es.service_id = :service_id AND e.is_active = 1 AND u.is_active = 1'
+    );
+    $statement->execute(['service_id' => $serviceId]);
+    $employees = $statement->fetchAll(PDO::FETCH_COLUMN);
+
+    $hasSlot = false;
+    foreach ($employees as $employeeId) {
+        for ($offset = 0; $offset < 7; $offset++) {
+            $date = date('Y-m-d', strtotime('+' . $offset . ' day'));
+            if ($availability->slotsFor((int) $employeeId, $serviceId, $date) !== []) {
+                $hasSlot = true;
+                break 2;
+            }
+        }
+    }
+
+    if (!$hasSlot) {
+        $bad[] = (string) $serviceId;
+    }
+}
+
+if ($bad === []) {
+    echo "OK\n";
+    exit(0);
+}
+
+echo 'BRAK SLOTÓW: ' . implode(',', $bad) . "\n";
+exit(1);
+PHP
+)
+    if [ "$SLOT_RESULT" = "OK" ]; then
+        pass "97. oferta available=7: każda usługa ma wolny slot w 7 dniach"
+    else
+        fail "97. oferta available=7: każda usługa ma wolny slot w 7 dniach" \
+            "$(printf '%s' "$SLOT_RESULT" | tr '\n' ' ')"
+    fi
+else
+    fail "97. oferta available=7: każda usługa ma wolny slot w 7 dniach" \
+        "kod=$code usługi='${SERVICE_IDS:-brak}'"
 fi
 
 # --- testy wymagające przeglądarki lub restartu kontenera ----------------
