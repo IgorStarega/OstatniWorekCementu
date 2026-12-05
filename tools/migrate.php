@@ -23,6 +23,12 @@ if ($files === false || $files === []) {
 
 sort($files, SORT_STRING);
 
+// tools/test-sqlsplit.php ładuje tylko funkcję (bez łączenia z bazą).
+// Funkcje zdefiniowane niżej są dostępne dzięki hoistingowi PHP.
+if (defined('OWC_SQL_SPLITTER_ONLY')) {
+    return;
+}
+
 $host = getenv('DB_HOST') ?: 'db';
 $port = getenv('DB_PORT') ?: '3306';
 $name = getenv('DB_NAME') ?: '';
@@ -49,8 +55,16 @@ try {
 
 /**
  * Dzieli zawartość pliku SQL na pojedyncze instrukcje.
- * Respektuje literały w '...' i "..." (z podwojonymi cudzysłowami oraz backslashami),
- * komentarze liniowe (-- oraz #) i komentarze blokowe (/* ... * /).
+ *
+ * Obsługuje:
+ *  - literały w '...', "..." i `...` (z podwojonymi cudzysłowami oraz backslashami),
+ *  - komentarze liniowe (-- oraz #) i blokowe (/* ... * /),
+ *  - komendę klienta MySQL `DELIMITER xx` (nie trafia do bazy),
+ *  - bloki BEGIN...END w CREATE TRIGGER/PROCEDURE/FUNCTION/EVENT — średniki
+ *    wewnątrz bloku nie kończą instrukcji.
+ *
+ * CREATE bez bloku BEGIN (np. jednolinijkowa funkcja `... RETURN (SELECT ...);`)
+ * działa jak zwykłe DDL/DML i kończy się na separatorze.
  *
  * @return list<string>
  */
@@ -61,7 +75,52 @@ function splitSqlStatements(string $sql): array
     $length = strlen($sql);
     $i = 0;
 
+    // Bieżący separator. Domyślnie średnik; `DELIMITER $$` zmienia go na $$.
+    $delimiter = ';';
+    $delimiterLength = 1;
+
+    // Stan bloku BEGIN...END w bieżącej instrukcji CREATE.
+    $compoundCreate = false;
+    $blockDepth = 0;
+    $sawBegin = false;
+
     while ($i < $length) {
+        // `DELIMITER` jest poleceniem klienta mysql, nie serwera. Rozpoznajemy
+        // je tylko na początku instrukcji (po komentarzach/białych znakach).
+        if (trim($current) === '') {
+            $tail = substr($sql, $i);
+            if (preg_match('/^\s*DELIMITER[ \t]+(\S+)[ \t]*(?:\r\n|\r|\n|$)/i', $tail, $match) === 1) {
+                $delimiter = $match[1];
+                $delimiterLength = strlen($delimiter);
+                $current = '';
+                $i += strlen($match[0]);
+                continue;
+            }
+        }
+
+        // Separator sprawdzamy przed zwykłym znakiem. Wewnątrz otwartego
+        // bloku BEGIN...END separator jest częścią instrukcji.
+        if ($delimiterLength > 0
+            && substr($sql, $i, $delimiterLength) === $delimiter) {
+            if ($compoundCreate && $sawBegin && $blockDepth > 0) {
+                $current .= $delimiter;
+                $i += $delimiterLength;
+                continue;
+            }
+
+            $trimmed = trim($current);
+            if ($trimmed !== '') {
+                $statements[] = $trimmed;
+            }
+
+            $current = '';
+            $compoundCreate = false;
+            $blockDepth = 0;
+            $sawBegin = false;
+            $i += $delimiterLength;
+            continue;
+        }
+
         $ch = $sql[$i];
         $next = ($i + 1 < $length) ? $sql[$i + 1] : '';
 
@@ -96,8 +155,8 @@ function splitSqlStatements(string $sql): array
             continue;
         }
 
-        // Literały napisowe: '...' lub "..."
-        if ($ch === "'" || $ch === '"') {
+        // Literały napisowe: '...', "..." lub `...`
+        if ($ch === "'" || $ch === '"' || $ch === '`') {
             $quote = $ch;
             $current .= $ch;
             $i++;
@@ -107,7 +166,7 @@ function splitSqlStatements(string $sql): array
                 $current .= $c;
                 $i++;
 
-                if ($c === '\\') {
+                if ($c === '\\' && $quote !== '`') {
                     if ($i < $length) {
                         $current .= $sql[$i];
                         $i++;
@@ -127,14 +186,39 @@ function splitSqlStatements(string $sql): array
             continue;
         }
 
-        // Koniec instrukcji
-        if ($ch === ';') {
-            $trimmed = trim($current);
-            if ($trimmed !== '') {
-                $statements[] = $trimmed;
+        // Słowa czytamy w całości, żeby BEGIN/END rozpoznawać jako osobne
+        // tokeny (a nie fragmenty nazw typu `begin_date`).
+        if (preg_match('/[A-Za-z_]/', $ch) === 1) {
+            $word = '';
+            while ($i < $length && preg_match('/[A-Za-z0-9_]/', $sql[$i]) === 1) {
+                $word .= $sql[$i];
+                $i++;
             }
-            $current = '';
-            $i++;
+            $current .= $word;
+
+            if (!$compoundCreate
+                && preg_match(
+                    '/^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*(?:`[^`]*`|\'[^\']*\'|\S+)\s+)?(?:TRIGGER|PROCEDURE|FUNCTION|EVENT)\b/i',
+                    $current
+                ) === 1) {
+                $compoundCreate = true;
+            }
+
+            if ($compoundCreate) {
+                $upperWord = strtoupper($word);
+
+                if ($upperWord === 'BEGIN') {
+                    $blockDepth++;
+                    $sawBegin = true;
+                } elseif ($upperWord === 'END') {
+                    // `END IF`, `END WHILE`, `END LOOP`, `END CASE`, `END REPEAT`
+                    // zamykają konstrukcję języka, a nie blok BEGIN...END.
+                    $nextWord = sqlNextWord($sql, $i);
+                    if (!in_array($nextWord, ['IF', 'WHILE', 'LOOP', 'CASE', 'REPEAT'], true)) {
+                        $blockDepth = max(0, $blockDepth - 1);
+                    }
+                }
+            }
             continue;
         }
 
@@ -148,6 +232,68 @@ function splitSqlStatements(string $sql): array
     }
 
     return $statements;
+}
+
+/**
+ * Podgląda następne słowo bez ruszania głównego kursora. Pomija białe znaki
+ * i komentarze, żeby `END` + komentarz blokowy + `IF` nadal było rozpoznane jako END IF.
+ */
+function sqlNextWord(string $sql, int $offset): string
+{
+    $length = strlen($sql);
+    $i = $offset;
+
+    while ($i < $length) {
+        $ch = $sql[$i];
+        $next = ($i + 1 < $length) ? $sql[$i + 1] : '';
+
+        if ($ch === ' ' || $ch === "\t" || $ch === "\r" || $ch === "\n") {
+            $i++;
+            continue;
+        }
+
+        if ($ch === '-' && $next === '-') {
+            $after = ($i + 2 < $length) ? $sql[$i + 2] : '';
+            if ($after === '' || $after === ' ' || $after === "\t" || $after === "\r" || $after === "\n") {
+                $i += 2;
+                while ($i < $length && $sql[$i] !== "\n") {
+                    $i++;
+                }
+                continue;
+            }
+        }
+
+        if ($ch === '#') {
+            $i++;
+            while ($i < $length && $sql[$i] !== "\n") {
+                $i++;
+            }
+            continue;
+        }
+
+        if ($ch === '/' && $next === '*') {
+            $i += 2;
+            while ($i < $length && !($sql[$i] === '*' && ($i + 1 < $length) && $sql[$i + 1] === '/')) {
+                $i++;
+            }
+            $i += 2;
+            continue;
+        }
+
+        break;
+    }
+
+    if ($i >= $length || preg_match('/[A-Za-z_]/', $sql[$i]) !== 1) {
+        return '';
+    }
+
+    $word = '';
+    while ($i < $length && preg_match('/[A-Za-z0-9_]/', $sql[$i]) === 1) {
+        $word .= $sql[$i];
+        $i++;
+    }
+
+    return strtoupper($word);
 }
 
 try {
