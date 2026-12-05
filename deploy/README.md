@@ -1,8 +1,9 @@
 # Deploy produkcyjny — obraz GHCR
 
 Gotowy stos produkcyjny: aplikacja z `ghcr.io/igorstarega/ostatniworekcementu`,
-MySQL 8.0 i phpMyAdmin. **Nie służy do rozwoju** — do tego jest
-`docker-compose.yml` w katalogu głównym (build z kodu i bind mount).
+MySQL 8.0 i opcjonalny phpMyAdmin (profil `tools`, domyślnie wyłączony).
+**Nie służy do rozwoju** — do tego jest `docker-compose.yml` w katalogu głównym
+(build z kodu i bind mount).
 
 Wszystkie polecenia wykonuj w katalogu `deploy/`.
 
@@ -72,18 +73,36 @@ docker compose logs -f app
 ```
 
 Aplikacja: `http://127.0.0.1:8082/` (lokalnie) lub `APP_URL` za tunelem.
-phpMyAdmin: `http://127.0.0.1:8084/` — za tunelem ustaw
-`PMA_ABSOLUTE_URI` z ukośnikiem na końcu, np. `https://php.dziadu.dev/`.
+phpMyAdmin nie startuje domyślnie (profil `tools`). Na czas oceny:
+`docker compose --profile tools up -d phpmyadmin`, potem `http://127.0.0.1:8084/`.
+Za tunelem ustaw `PMA_ABSOLUTE_URI` z ukośnikiem na końcu, np. `https://php.dziadu.dev/`.
 
 ## Sprawdzenie po starcie
 
 ```bash
 docker compose logs app | grep -i migrate
 docker compose exec db sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE" -e "SHOW TABLES;"'
-# 13 tabel domenowych + schema_migrations (tabela techniczna)
+# 14 tabel domenowych + schema_migrations + 5 widoków (obiekty 010)
 docker compose exec app php -r 'var_dump(getenv("DB_PASS"));'
 # ma zwrócić wartość, nie false
 ```
+
+## Co wysłać do oceny
+
+| Co | Wartość / instrukcja |
+|---|---|
+| Link aplikacji | <https://owc.dziadu.dev> (lokalnie: <http://127.0.0.1:8082/>) |
+| Konto klienta | `anna.kowalska@example.com` / `Haslo123!` |
+| Konto pracownika | `jan.kowalski@example.com` / `Haslo123!` |
+| Konto administratora | `admin@ostatniworekcementu.pl` / `Haslo123!` |
+| Link phpMyAdmin | <https://php.dziadu.dev/> (po podniesieniu profilu, patrz niżej) |
+| Podniesienie PMA na czas oceny | `cd deploy && docker compose --profile tools up -d phpmyadmin` — logowanie: `root` / `MYSQL_ROOT_PASSWORD` z `.env`. Po ocenie: `docker compose stop phpmyadmin`. W produkcie PMA **nie startuje domyślnie** (`profiles: ["tools"]`, `restart: "no"`). |
+| Repozytorium GitHub | <https://github.com/IgorStarega/OstatniWorekCementu> |
+| Dokumentacja techniczna | [`../docs/DOKUMENTACJA.md`](../docs/DOKUMENTACJA.md) oraz <https://github.com/IgorStarega/OstatniWorekCementu/blob/main/docs/DOKUMENTACJA.md> |
+| Opis widoków, triggerów, funkcji | [`../docs/WIDOKI-WYZWALACZE-FUNKCJE.txt`](../docs/WIDOKI-WYZWALACZE-FUNKCJE.txt) oraz <https://github.com/IgorStarega/OstatniWorekCementu/blob/main/docs/WIDOKI-WYZWALACZE-FUNKCJE.txt> |
+
+Hasła kont testowych są takie same w całym projekcie (hash w bazie to `Haslo123!`).
+Konta są potwierdzone, więc logowanie działa od razu.
 
 ## Aktualizacja
 
@@ -115,9 +134,9 @@ docker compose logs app | grep -i migrate
 docker compose exec app php /var/www/html/tools/migrate.php --status
 ```
 
-Po migracjach `SHOW TABLES` zwraca **13 tabel domenowych + `schema_migrations`**
-(m.in. `status_history`, `admin_log` i `employee_days_off`). Automat można
-wyłączyć zmienną środowiskową `RUN_MIGRATIONS=0`.
+Po migracjach baza ma **14 tabel domenowych + `schema_migrations` + 5 widoków,
+6 wyzwalaczy, 4 funkcje i 1 procedurę** (m.in. `status_history`, `admin_log`,
+`employee_days_off`). Automat można wyłączyć zmienną środowiskową `RUN_MIGRATIONS=0`.
 
 Opis migracji i zasady regenerowania `database.sql` są w głównym `README.md`
 (sekcja „Aktualizacja istniejącej bazy”).
