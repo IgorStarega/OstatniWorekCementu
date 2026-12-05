@@ -22,6 +22,17 @@ class AdminController
         $logReady = !in_array('admin_log', $missing, true);
         $daysOffReady = !in_array('employee_days_off', $missing, true);
 
+        // Raport dzienny z procedury SQL (migracja 010) — zakres ostatnich
+        // 30 dni. To jedyne miejsce, w którym panel agreguje po dniach;
+        // nie dokładamy drugiego wykresu obok statystyk statusów.
+        $report = $pdo->prepare('CALL sp_reservation_report(?, ?)');
+        $report->execute([
+            date('Y-m-d', strtotime('-29 days')),
+            date('Y-m-d'),
+        ]);
+        $dailyReport = $report->fetchAll();
+        $report->closeCursor();
+
         $this->render('dashboard', 'Dashboard', [
             'counters'           => $stats->counters(),
             'upcoming'           => $reservations->upcoming(5),
@@ -31,6 +42,7 @@ class AdminController
             'revenuePending'     => $stats->revenuePending(),
             'averageCompleted'   => $stats->averageCompleted(),
             'monthly'            => $stats->monthlyStats(),
+            'dailyReport'        => $dailyReport,
             'topServices'        => $stats->topServices(5),
             'workload'           => $stats->workload(),
             'recentLog'          => $logReady ? (new AdminLog($pdo))->recent(6) : [],

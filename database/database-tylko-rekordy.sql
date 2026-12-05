@@ -421,7 +421,12 @@ VALUES
 -- autor = administrator (id 7), data = created_at rezerwacji.
 -- =========================================
 
+-- NOT EXISTS: jeśli strukturę importujemy razem z triggerami z migracji 010,
+-- trigger mógł już dopisać wpis przy INSERT rezerwacji. Nie dublujemy historii.
 INSERT INTO status_history
 (reservation_id, old_status, new_status, changed_by, changed_at)
-SELECT id, NULL, status, 7, created_at
-FROM reservations;
+SELECT r.id, NULL, r.status, 7, r.created_at
+FROM reservations r
+WHERE NOT EXISTS (
+  SELECT 1 FROM status_history h WHERE h.reservation_id = r.id
+);

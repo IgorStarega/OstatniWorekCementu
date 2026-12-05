@@ -276,3 +276,107 @@ BEGIN
 END$$
 
 DELIMITER ;
+
+-- =========================================================================
+-- C. FUNKCJE I PROCEDURA
+--
+-- Wszystkie funkcje są DETERMINISTIC READS SQL DATA, żeby nie wymagały
+-- SUPER przy włączonym binlogu (log_bin_trust_function_creators = 1).
+-- =========================================================================
+
+DROP FUNCTION IF EXISTS `fn_employee_free_minutes`;
+DROP FUNCTION IF EXISTS `fn_service_popularity`;
+DROP FUNCTION IF EXISTS `fn_client_lifetime_value`;
+DROP FUNCTION IF EXISTS `fn_category_active_services`;
+DROP PROCEDURE IF EXISTS `sp_reservation_report`;
+
+DELIMITER $$
+
+-- Wolne minuty pracownika w danym dniu: okno pracy minus rezerwacje
+-- (bez anulowanych) minus przerwy. Jedno zapytanie z podzapytaniami,
+-- bez pętli po slotach — sam algorytm slotów zostaje w AvailabilityService.
+CREATE FUNCTION `fn_employee_free_minutes`(p_employee_id INT, p_date DATE)
+RETURNS INT
+DETERMINISTIC
+READS SQL DATA
+COMMENT 'Wolne minuty pracownika w dniu: okno pracy - rezerwacje - przerwy'
+RETURN COALESCE((
+  SELECT GREATEST(
+    0,
+    TIMESTAMPDIFF(MINUTE, a.`start_time`, a.`end_time`)
+    - COALESCE((
+        SELECT SUM(TIMESTAMPDIFF(MINUTE, r.`start_time`, r.`end_time`))
+        FROM `reservations` r
+        WHERE r.`employee_id` = p_employee_id
+          AND r.`reservation_date` = p_date
+          AND r.`status` <> 'anulowana'
+      ), 0)
+    - COALESCE((
+        SELECT SUM(TIMESTAMPDIFF(MINUTE, b.`start_time`, b.`end_time`))
+        FROM `employee_breaks` b
+        WHERE b.`employee_id` = p_employee_id
+          AND b.`day_of_week` = WEEKDAY(p_date) + 1
+      ), 0)
+  )
+  FROM `employee_availability` a
+  WHERE a.`employee_id` = p_employee_id
+    AND a.`day_of_week` = WEEKDAY(p_date) + 1
+  LIMIT 1
+), 0)$$
+
+-- Popularność usługi: liczba nieanulowanych rezerwacji.
+CREATE FUNCTION `fn_service_popularity`(p_service_id INT)
+RETURNS INT
+DETERMINISTIC
+READS SQL DATA
+COMMENT 'Liczba nieanulowanych rezerwacji usługi'
+RETURN (
+  SELECT COUNT(*)
+  FROM `reservations` r
+  WHERE r.`service_id` = p_service_id
+    AND r.`status` <> 'anulowana'
+)$$
+
+-- Łączna wartość zrealizowanych wizyt klienta.
+CREATE FUNCTION `fn_client_lifetime_value`(p_user_id INT)
+RETURNS DECIMAL(10,2)
+DETERMINISTIC
+READS SQL DATA
+COMMENT 'Suma final_price zrealizowanych rezerwacji klienta'
+RETURN COALESCE((
+  SELECT SUM(r.`final_price`)
+  FROM `reservations` r
+  WHERE r.`user_id` = p_user_id
+    AND r.`status` = 'zrealizowana'
+), 0.00)$$
+
+-- Liczba aktywnych usług w kategorii.
+CREATE FUNCTION `fn_category_active_services`(p_category_id INT)
+RETURNS INT
+DETERMINISTIC
+READS SQL DATA
+COMMENT 'Liczba aktywnych usług w kategorii'
+RETURN (
+  SELECT COUNT(*)
+  FROM `services` s
+  WHERE s.`category_id` = p_category_id
+    AND s.`is_active` = 1
+)$$
+
+-- Raport dzienny dla panelu administratora: rezerwacje, zrealizowane
+-- i przychód w zakresie dat. Wywołanie: CALL sp_reservation_report(?, ?).
+CREATE PROCEDURE `sp_reservation_report`(IN p_from DATE, IN p_to DATE)
+COMMENT 'Dzienny raport rezerwacji i przychodu w zakresie dat'
+BEGIN
+  SELECT
+    r.`reservation_date` AS `data`,
+    COUNT(*) AS `reservations_count`,
+    SUM(CASE WHEN r.`status` = 'zrealizowana' THEN 1 ELSE 0 END) AS `completed_count`,
+    COALESCE(SUM(CASE WHEN r.`status` = 'zrealizowana' THEN r.`final_price` ELSE 0 END), 0) AS `revenue`
+  FROM `reservations` r
+  WHERE r.`reservation_date` BETWEEN p_from AND p_to
+  GROUP BY r.`reservation_date`
+  ORDER BY r.`reservation_date`;
+END$$
+
+DELIMITER ;

@@ -1682,7 +1682,7 @@ else
 fi
 
 # 93. Liczba obiektów: 14 tabel bazowych (bez schema_migrations),
-# 5 widoków i 6 wyzwalaczy z migracji 010.
+# 5 widoków, 6 wyzwalaczy, 4 funkcje i 1 procedura z migracji 010.
 APP_TABLES=$(dbq "SELECT COUNT(*) FROM information_schema.TABLES
     WHERE TABLE_SCHEMA = DATABASE()
       AND TABLE_NAME <> 'schema_migrations'
@@ -1691,13 +1691,18 @@ APP_VIEWS=$(dbq "SELECT COUNT(*) FROM information_schema.VIEWS
     WHERE TABLE_SCHEMA = DATABASE()")
 APP_TRIGGERS=$(dbq "SELECT COUNT(*) FROM information_schema.TRIGGERS
     WHERE TRIGGER_SCHEMA = DATABASE()")
+APP_FUNCTIONS=$(dbq "SELECT COUNT(*) FROM information_schema.ROUTINES
+    WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_TYPE = 'FUNCTION'")
+APP_PROCEDURES=$(dbq "SELECT COUNT(*) FROM information_schema.ROUTINES
+    WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_TYPE = 'PROCEDURE'")
 DDL_TABLES=$(grep -c 'CREATE TABLE' database/database-bez-rekordow.sql)
 if [ "$APP_TABLES" = "14" ] && [ "$DDL_TABLES" = "14" ] \
-   && [ "$APP_VIEWS" = "5" ] && [ "$APP_TRIGGERS" = "6" ]; then
-    pass "93. baza: 14 tabel, 5 widoków i 6 wyzwalaczy"
+   && [ "$APP_VIEWS" = "5" ] && [ "$APP_TRIGGERS" = "6" ] \
+   && [ "$APP_FUNCTIONS" = "4" ] && [ "$APP_PROCEDURES" = "1" ]; then
+    pass "93. baza: 14 tabel, 5 widoków, 6 triggerów, 4 funkcje, 1 procedura"
 else
-    fail "93. baza: 14 tabel, 5 widoków i 6 wyzwalaczy" \
-        "tabele=$APP_TABLES DDL=$DDL_TABLES widoki=$APP_VIEWS triggery=$APP_TRIGGERS"
+    fail "93. baza: 14 tabel, 5 widoków, 6 triggerów, 4 funkcje, 1 procedura" \
+        "tabele=$APP_TABLES DDL=$DDL_TABLES widoki=$APP_VIEWS triggery=$APP_TRIGGERS funkcje=$APP_FUNCTIONS procedury=$APP_PROCEDURES"
 fi
 
 # 94. Każda tabela ma klucz główny.

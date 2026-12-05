@@ -191,6 +191,56 @@ $reservationHeading = $upcoming !== [] ? 'Najbliższe rezerwacje' : 'Ostatnie re
     </div>
 
     <div class="row g-3 mt-1">
+        <div class="col-12">
+            <h4 class="admin-stat-heading">Raport dzienny — ostatnie 30 dni</h4>
+
+            <?php if ($dailyReport === []): ?>
+                <p class="admin-empty mb-0">Brak rezerwacji w ostatnich 30 dniach.</p>
+            <?php else: ?>
+                <div class="table-wrap admin-table-wrap">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead>
+                            <tr>
+                                <th scope="col">Data</th>
+                                <th scope="col" class="text-end">Rezerwacje</th>
+                                <th scope="col" class="text-end">Zrealizowane</th>
+                                <th scope="col" class="text-end">Przychód</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php foreach ($dailyReport as $reportRow): ?>
+                                <?php
+                                $reportDate = strtotime((string) $reportRow['data']);
+                                ?>
+                                <tr>
+                                    <td data-label="Data">
+                                        <?= $reportDate !== false
+                                            ? htmlspecialchars(date('d.m.Y', $reportDate), ENT_QUOTES, 'UTF-8')
+                                            : '—' ?>
+                                    </td>
+                                    <td data-label="Rezerwacje" class="text-end">
+                                        <?= (int) $reportRow['reservations_count'] ?>
+                                    </td>
+                                    <td data-label="Zrealizowane" class="text-end">
+                                        <?= (int) $reportRow['completed_count'] ?>
+                                    </td>
+                                    <td data-label="Przychód" class="text-end">
+                                        <?= htmlspecialchars(
+                                            number_format((float) $reportRow['revenue'], 2, ',', ' ') . ' zł',
+                                            ENT_QUOTES,
+                                            'UTF-8'
+                                        ) ?>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                </div>
+            <?php endif; ?>
+        </div>
+    </div>
+
+    <div class="row g-3 mt-1">
         <div class="col-lg-6">
             <h4 class="admin-stat-heading">Najczęściej rezerwowane usługi (TOP 5)</h4>
 
