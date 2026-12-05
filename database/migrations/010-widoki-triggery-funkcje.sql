@@ -143,3 +143,136 @@ JOIN `users` eu ON eu.`id` = e.`user_id`
 JOIN `services` s ON s.`id` = r.`service_id`
 WHERE r.`reservation_date` >= CURDATE()
   AND r.`status` <> 'anulowana';
+
+-- =========================================================================
+-- B. WYZWALACZE
+--
+-- MySQL nie ma CREATE OR REPLACE TRIGGER, więc najpierw DROP IF EXISTS.
+-- Bloki BEGIN...END są otoczone DELIMITER $$, żeby plik działał zarówno
+-- przez tools/migrate.php, jak i przez klienta mysql (tools/migrate.sh).
+-- =========================================================================
+
+DROP TRIGGER IF EXISTS `trg_reservations_no_overlap_ins`;
+DROP TRIGGER IF EXISTS `trg_reservations_no_overlap_upd`;
+DROP TRIGGER IF EXISTS `trg_reservations_break_ins`;
+DROP TRIGGER IF EXISTS `trg_history_after_insert`;
+DROP TRIGGER IF EXISTS `trg_history_after_update`;
+DROP TRIGGER IF EXISTS `trg_services_before_delete`;
+
+DELIMITER $$
+
+-- 1) Nakładanie terminów przy INSERT. SELECT z tej samej tabeli jest
+-- dozwolony w BEFORE INSERT; UPDATE/INSERT na reservations spowodowałby 1442.
+CREATE TRIGGER `trg_reservations_no_overlap_ins`
+BEFORE INSERT ON `reservations`
+FOR EACH ROW
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM `reservations` r
+    WHERE r.`employee_id` = NEW.`employee_id`
+      AND r.`reservation_date` = NEW.`reservation_date`
+      AND r.`status` <> 'anulowana'
+      AND NEW.`start_time` < r.`end_time`
+      AND NEW.`end_time` > r.`start_time`
+  ) THEN
+    SIGNAL SQLSTATE '45000'
+      SET MESSAGE_TEXT = 'Termin nachodzi na inną rezerwację pracownika.';
+  END IF;
+END$$
+
+-- 2) To samo przy UPDATE; własny wiersz nie jest konfliktem.
+CREATE TRIGGER `trg_reservations_no_overlap_upd`
+BEFORE UPDATE ON `reservations`
+FOR EACH ROW
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM `reservations` r
+    WHERE r.`employee_id` = NEW.`employee_id`
+      AND r.`reservation_date` = NEW.`reservation_date`
+      AND r.`id` <> NEW.`id`
+      AND r.`status` <> 'anulowana'
+      AND NEW.`start_time` < r.`end_time`
+      AND NEW.`end_time` > r.`start_time`
+  ) THEN
+    SIGNAL SQLSTATE '45000'
+      SET MESSAGE_TEXT = 'Termin nachodzi na inną rezerwację pracownika.';
+  END IF;
+END$$
+
+-- 3) Przerwa pracownika. WEEKDAY() zwraca 0 = poniedziałek, a baza używa
+-- 1 = poniedziałek (PHP date('N')), dlatego dodajemy 1.
+CREATE TRIGGER `trg_reservations_break_ins`
+BEFORE INSERT ON `reservations`
+FOR EACH ROW
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM `employee_breaks` b
+    WHERE b.`employee_id` = NEW.`employee_id`
+      AND b.`day_of_week` = WEEKDAY(NEW.`reservation_date`) + 1
+      AND NEW.`start_time` < b.`end_time`
+      AND NEW.`end_time` > b.`start_time`
+  ) THEN
+    SIGNAL SQLSTATE '45000'
+      SET MESSAGE_TEXT = 'Termin nachodzi na przerwę pracownika.';
+  END IF;
+END$$
+
+-- 4) Historia przy utworzeniu rezerwacji. Zmienna @app_user_id jest
+-- ustawiana przez Reservation::setAppUserId(); poza aplikacją może być NULL.
+CREATE TRIGGER `trg_history_after_insert`
+AFTER INSERT ON `reservations`
+FOR EACH ROW
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.`TABLES`
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'status_history'
+  ) THEN
+    INSERT INTO `status_history`
+      (`reservation_id`, `old_status`, `new_status`, `changed_by`, `changed_at`)
+    VALUES
+      (NEW.`id`, NULL, NEW.`status`, @app_user_id, NOW());
+  END IF;
+END$$
+
+-- 5) Historia tylko przy faktycznej zmianie statusu.
+CREATE TRIGGER `trg_history_after_update`
+AFTER UPDATE ON `reservations`
+FOR EACH ROW
+BEGIN
+  IF OLD.`status` <> NEW.`status` THEN
+    IF EXISTS (
+      SELECT 1
+      FROM information_schema.`TABLES`
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'status_history'
+    ) THEN
+      INSERT INTO `status_history`
+        (`reservation_id`, `old_status`, `new_status`, `changed_by`, `changed_at`)
+      VALUES
+        (NEW.`id`, OLD.`status`, NEW.`status`, @app_user_id, NOW());
+    END IF;
+  END IF;
+END$$
+
+-- 6) Usługa z rezerwacjami nie może zniknąć. Kontrola w PHP zostaje,
+-- ale trigger jest siatką bezpieczeństwa dla zapisów poza aplikacją.
+CREATE TRIGGER `trg_services_before_delete`
+BEFORE DELETE ON `services`
+FOR EACH ROW
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM `reservations` r
+    WHERE r.`service_id` = OLD.`id`
+  ) THEN
+    SIGNAL SQLSTATE '45000'
+      SET MESSAGE_TEXT = 'Nie można usunąć usługi, która ma rezerwacje.';
+  END IF;
+END$$
+
+DELIMITER ;

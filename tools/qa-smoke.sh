@@ -383,7 +383,9 @@ else
     fail "18b. schema_migrations zawiera wszystkie migracje z katalogu" "w bazie: $(printf '%s' "$APPLIED_MIGS" | tr '\n' ' ')"
 fi
 
-# --- 19. Migracje idempotentne (002–008, dwa razy) -----------------------
+# --- 19. Migracje idempotentne (002–010, dwa razy) -----------------------
+# 010 zawiera DELIMITER i bloki BEGIN...END, więc test sprawdza też, że
+# plik działa przez zwykłego klienta mysql (nie tylko przez migrate.php).
 MIG_OUT="$TMP/mig.txt"
 for _ in 1 2; do
     for migration in \
@@ -393,16 +395,18 @@ for _ in 1 2; do
         005-historia-statusow.sql \
         006-log-administratora.sql \
         007-dni-wolne.sql \
-        008-przerwy.sql; do
+        008-przerwy.sql \
+        009-indeksy.sql \
+        010-widoki-triggery-funkcje.sql; do
         docker compose exec -T "$DB_SERVICE" sh -c \
             'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"' \
             < "database/migrations/$migration" >>"$MIG_OUT" 2>&1
     done
 done
 if ! grep -qi 'ERROR' "$MIG_OUT"; then
-    pass "19. Migracje 002–008 idempotentne (dwa przebiegi)"
+    pass "19. Migracje 002–010 idempotentne (dwa przebiegi)"
 else
-    fail "19. Migracje 002–008 idempotentne (dwa przebiegi)" "$(grep -i 'ERROR' "$MIG_OUT" | head -1)"
+    fail "19. Migracje 002–010 idempotentne (dwa przebiegi)" "$(grep -i 'ERROR' "$MIG_OUT" | head -1)"
 fi
 
 # --- 20. Retencja email_sends -------------------------------------------
@@ -1677,14 +1681,23 @@ else
     pass "92. .env nie jest w repozytorium"
 fi
 
-# 93. Liczba tabel aplikacji = 14 (bez technicznej schema_migrations).
+# 93. Liczba obiektów: 14 tabel bazowych (bez schema_migrations),
+# 5 widoków i 6 wyzwalaczy z migracji 010.
 APP_TABLES=$(dbq "SELECT COUNT(*) FROM information_schema.TABLES
-    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME <> 'schema_migrations'")
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME <> 'schema_migrations'
+      AND TABLE_TYPE = 'BASE TABLE'")
+APP_VIEWS=$(dbq "SELECT COUNT(*) FROM information_schema.VIEWS
+    WHERE TABLE_SCHEMA = DATABASE()")
+APP_TRIGGERS=$(dbq "SELECT COUNT(*) FROM information_schema.TRIGGERS
+    WHERE TRIGGER_SCHEMA = DATABASE()")
 DDL_TABLES=$(grep -c 'CREATE TABLE' database/database-bez-rekordow.sql)
-if [ "$APP_TABLES" = "14" ] && [ "$DDL_TABLES" = "14" ]; then
-    pass "93. baza i DDL mają 14 tabel aplikacji"
+if [ "$APP_TABLES" = "14" ] && [ "$DDL_TABLES" = "14" ] \
+   && [ "$APP_VIEWS" = "5" ] && [ "$APP_TRIGGERS" = "6" ]; then
+    pass "93. baza: 14 tabel, 5 widoków i 6 wyzwalaczy"
 else
-    fail "93. baza i DDL mają 14 tabel aplikacji" "baza=$APP_TABLES DDL=$DDL_TABLES"
+    fail "93. baza: 14 tabel, 5 widoków i 6 wyzwalaczy" \
+        "tabele=$APP_TABLES DDL=$DDL_TABLES widoki=$APP_VIEWS triggery=$APP_TRIGGERS"
 fi
 
 # 94. Każda tabela ma klucz główny.
